@@ -1,0 +1,7 @@
+/data
+/out
+/weights
+/pengpt
+/third_party
+__pycache__/
+*.pyc

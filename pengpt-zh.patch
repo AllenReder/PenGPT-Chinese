@@ -1,0 +1,335 @@
+diff --git a/pengpt.py b/pengpt.py
+index ac2463a..b1ef8cf 100644
+--- a/pengpt.py
++++ b/pengpt.py
+@@ -15,7 +15,7 @@ import torch.distributed as dist
+ import torch.nn as nn
+ from torch.nn import functional as F
+ 
+-from strokes import Strokes, curves, grid, held_out, plot, stem, to_points, to_strokes
++from strokes import StrokeFile, Strokes, curves, grid, held_out, plot, stem, to_points, to_strokes
+ 
+ 
+ @dataclass
+@@ -30,6 +30,13 @@ class DataConfig:
+     max_seq_length: int = 256
+     max_text_length: int = 50
+     text_end: bool = True
++    text_tokens: str = "byte"
++    exclude: str = ""
++    glyph: str = ""
++    glyph_file: str = ""
++    glyph_drop: float = 0.25
++    text_drop: float = 0.35
++    glyph_len: int = 128
+     grid: float = 0.02
+     n_merges: int = 512
+     tokenizer: str = "scribe"
+@@ -65,6 +72,7 @@ class ModelConfig:
+     pen_pos_bands: int = 8
+     pen_pos_jitter: int = 32
+     pen_rotary: bool = False
++    pen_reset: bool = False
+     source_dropout: float = 0.1
+     dropout: float = 0.0
+     n_sources: int = 0
+@@ -72,6 +80,9 @@ class ModelConfig:
+     context_slots: int = 0
+     context_width: int = 0
+     context_kinds: int = 0
++    shape_kind: str = ""
++    shape_slots: int = 0
++    shape_len: int = 0
+     vocab_size: int = -1
+     block_size: int = -1
+     context_vocab_size: int = -1
+@@ -116,7 +127,7 @@ class TrainConfig:
+ 
+ CLASSES = (DataConfig, ModelConfig, TrainConfig)
+ DERIVED_FIELDS = {"vocab_size", "block_size", "context_vocab_size", "context_block_size", "n_sources", "context_dim", "context_slots",
+-                  "context_width", "context_kinds"}
++                  "context_width", "context_kinds", "shape_kind", "shape_slots", "shape_len"}
+ X_HEIGHT, INK_HEIGHT, SPACING, SHORT_LETTERS = 0.123, 0.22, 0.01, set("acemnorsuvwxz")
+ 
+ 
+@@ -397,6 +408,34 @@ class ByteTokenizer:
+         return bytes(i - 1 for i in ids).decode(errors="replace")
+ 
+ 
++class CharTokenizer(ByteTokenizer):
++    """One id per character. ASCII keeps its byte id; a CJK ideograph (U+4E00 to U+9FFF) gets 258 plus its offset;
++    anything else falls back to its UTF-8 bytes."""
++
++    FIRST, LAST = 0x4E00, 0x9FFF
++
++    def __init__(self, end=True):
++        super().__init__(end)
++        self.vocab_size = 258 + self.LAST - self.FIRST + 1
++
++    def encode(self, text, length):
++        ids = [i for ch in text for i in ([258 + ord(ch) - self.FIRST] if self.FIRST <= ord(ch) <= self.LAST else [b + 1 for b in ch.encode()])]
++        ids = ids[:length - self.end] + [self.END] * self.end
++        return np.array(ids + [self.PAD] * (length - len(ids)), dtype=np.int64)
++
++    def decode(self, ids):
++        ids = [int(i) for i in ids if int(i) != self.END]
++        ids = ids[:ids.index(self.PAD)] if self.PAD in ids else ids
++        out, held = "", []
++        for i in ids + [None]:
++            if i is None or i >= 258:
++                out += bytes(held).decode(errors="replace") + ("" if i is None else chr(i - 258 + self.FIRST))
++                held = []
++            else:
++                held.append(i - 1)
++        return out
++
++
+ def densify(points, step):
+     xy, pen = points[:, :2], points[:, 2]
+     d = np.diff(xy, axis=0)
+@@ -489,8 +528,18 @@ class Bank:
+ class Labels:
+ 
+     def __init__(self, cfg):
+-        self.cfg, self.tok = cfg, ByteTokenizer(cfg.text_end)
++        self.cfg, self.tok = cfg, (CharTokenizer if cfg.text_tokens == "char" else ByteTokenizer)(cfg.text_end)
++        assert not (cfg.text_tokens == "char" and cfg.hint > 0), "hint ids would collide with character ids"
+         self.tok.vocab_size += 40 * (cfg.hint > 0)
++        assert cfg.glyph in ("", "image", "skeleton"), f"unknown --glyph {cfg.glyph!r}"
++        self.shape_rows, self.shape_tokens = {}, {}
++        if cfg.glyph == "image":
++            saved = np.load(cfg.glyph_file)
++            self.shape_rows = {c: i + 1 for i, c in enumerate(str(saved["chars"]))}
++            self.shape_images = np.concatenate([np.zeros_like(saved["images"][:1]), saved["images"]])
++        elif cfg.glyph == "skeleton":
++            self.shape_file = StrokeFile(cfg.glyph_file)
++            self.shape_rows = {self.shape_file.tables["label"][j]: i for i, j in enumerate(self.shape_file.cols["label"])}
+ 
+     def of(self, i, text, rng=None):
+         return text
+@@ -504,7 +553,10 @@ class Labels:
+         return np.r_[self.tok.encode(told, length - 4), hints].astype(np.int64)
+ 
+     def model_fields(self):
+-        return dict(context_vocab_size=self.tok.vocab_size, context_block_size=self.cfg.max_text_length + self.cfg.text_end)
++        cfg = self.cfg
++        return dict(context_vocab_size=self.tok.vocab_size, context_block_size=cfg.max_text_length + cfg.text_end,
++                    shape_kind=cfg.glyph, shape_slots=cfg.max_words * bool(cfg.glyph),
++                    shape_len=cfg.glyph_len * (cfg.glyph == "skeleton"))
+ 
+ 
+ class Vectors:
+@@ -575,8 +627,30 @@ class PenDataset:
+         self.stroke_tok, self.told, self.cfg, self.augment, self.seed = stroke_tok, told, cfg, augment, seed
+         self.hand = kind(cfg) == "hand"
+ 
+-    def encode_text(self, told, ink=None, strokes=None):
+-        return self.told.encode(told, *(self.ask if ink is None and strokes is None else (ink, strokes)))
++    def encode_text(self, told, ink=None, strokes=None, shapes=None):
++        shapes = told.split() if shapes is None else shapes
++        if self.cfg.glyph and self.cfg.text_drop >= 1 and shapes and all(word in self.told.shape_rows for word in shapes):
++            told = ""                   # a model trained on shapes alone is never told the text of a word it has a shape for
++        context = self.told.encode(told, *(self.ask if ink is None and strokes is None else (ink, strokes)))
++        if not self.cfg.glyph:
++            return context
++        return np.concatenate([context, self.shapes_of(shapes)])
++
++    def shapes_of(self, words):
++        cfg, told, st = self.cfg, self.told, self.stroke_tok
++        if cfg.glyph == "image":
++            out = np.zeros(cfg.max_words, dtype=np.int64)
++            for k, word in enumerate(words[:cfg.max_words]):
++                out[k] = told.shape_rows.get(word, 0)
++            return out
++        out = np.full((cfg.max_words, cfg.glyph_len), st.PAD, dtype=np.int64)
++        for k, word in enumerate(words[:cfg.max_words]):
++            if word in told.shape_rows:
++                if word not in told.shape_tokens:
++                    ink = to_points(told.shape_file.strokes(told.shape_rows[word]))
++                    told.shape_tokens[word] = st.encode_word(ink)[:cfg.glyph_len]
++                out[k, :len(told.shape_tokens[word])] = told.shape_tokens[word]
++        return out.ravel()
+ 
+     def draw(self, rng):
+         cfg, group = self.cfg, self.groups[rng.choice(len(self.groups), p=self.group_p)]
+@@ -609,7 +683,14 @@ class PenDataset:
+         hints = []
+         if self.augment and cfg.hint > 0:
+             hints = [v if rng.random() < cfg.hint else None for v in measure(np.concatenate(words[:len(kept)]))]
+-        return np.concatenate(parts), self.encode_text(told, *hints), int(self.source_ids[kept[0]])
++        shapes = [self.bank_texts[j] for j in kept]
++        if self.augment and cfg.glyph:
++            u = rng.random()
++            if u < cfg.glyph_drop:
++                shapes = []
++            elif u < cfg.glyph_drop + cfg.text_drop and all(word in self.told.shape_rows for word in shapes):
++                told = ""
++        return np.concatenate(parts), self.encode_text(told, *(hints or [None, None]), shapes), int(self.source_ids[kept[0]])
+ 
+     def make_item(self, tokens, context, source=0):
+         st, block = self.stroke_tok, self.cfg.max_seq_length
+@@ -758,7 +839,12 @@ def check(texts, points, grid, name="", n=500, seed=0):
+ def words_of(f, cfg):
+     texts, writers = ([f.tables[k][j] for j in f.cols[k]] for k in ("label", "writer"))
+     good = np.array([len(t.encode()) <= cfg.max_text_length and len(t.split()) == 1 for t in texts])
+-    if not good.all():
++    if cfg.exclude:
++        left_out = set(open(cfg.exclude, encoding="utf-8").read().split())
++        hidden = np.array([t in left_out for t in texts])
++        print(f"Leaving out {(hidden & good).sum()} words of {f.path} whose label is one of the {len(left_out)} in {cfg.exclude}")
++        good &= ~hidden
++    elif not good.all():
+         print(f"Dropping {(~good).sum()} words from {f.path} whose text holds a space or exceeds "
+               f"max_text_length {cfg.max_text_length}")
+     return texts, writers, good
+@@ -981,6 +1067,16 @@ class PenTransformer(nn.Module):
+         self.register_buffer("pen_deltas", torch.zeros(cfg.vocab_size, 2, dtype=torch.long))
+         if cfg.pen_pos_bands > 0:
+             self.pen_pos_proj = nn.Linear(4 * cfg.pen_pos_bands, cfg.n_embd, bias=False)
++        if cfg.shape_kind:
++            assert cfg.pen_pos_bands > 0, "printed shapes are placed with the pen-position bands"
++            self.shape_slot_emb = nn.Embedding(cfg.shape_slots, cfg.n_embd)
++        if cfg.shape_kind == "image":
++            self.shape_net = nn.Sequential(nn.Conv2d(1, 32, 3, 2, 1), nn.ReLU(), nn.Conv2d(32, 64, 3, 2, 1), nn.ReLU(),
++                                           nn.Conv2d(64, cfg.n_embd, 3, 2, 1))
++            self.register_buffer("shape_images", torch.zeros(1, 64, 64, dtype=torch.uint8), persistent=False)
++            self.register_buffer("shape_xy", torch.zeros(64, 2), persistent=False)
++        if cfg.shape_kind == "skeleton":
++            self.shape_pos_emb = nn.Embedding(cfg.shape_len, cfg.n_embd)
+         self.init_weights()
+         print(f"PenTransformer parameters: {sum(p.numel() for p in self.parameters()):,}")
+ 
+@@ -994,20 +1090,46 @@ class PenTransformer(nn.Module):
+                 nn.init.uniform_(p, -0.4 * s, 0.4 * s)
+             elif p.ndim == 2 and (name.startswith("blocks.") or name.startswith("pen_pos")):
+                 nn.init.uniform_(p, -s, s)
+-        for emb in (self.tok_emb, self.ctx_emb, self.ctx_pos_emb):
++        shape_embs = [getattr(self, n) for n in ("shape_slot_emb", "shape_pos_emb") if hasattr(self, n)]
++        for emb in (self.tok_emb, self.ctx_emb, self.ctx_pos_emb, *shape_embs):
+             nn.init.normal_(emb.weight, std=0.8)
+         nn.init.normal_(self.head.weight, std=0.001)
+         if self.cfg.n_sources > 0:
+             nn.init.normal_(self.source_emb.weight, std=0.8)
+ 
++    def placed(self, xy):
++        k = torch.arange(self.cfg.pen_pos_bands, device=xy.device)
++        angles = xy[..., None].float() * (torch.pi / 2 ** (k + 1))
++        return self.pen_pos_proj(torch.cat([angles.sin(), angles.cos()], dim=-1).flatten(-2))
++
+     def embed(self, idx, pen_xy):
+         x = self.tok_emb(idx)
+         if self.cfg.pen_pos_bands > 0:
+-            k = torch.arange(self.cfg.pen_pos_bands, device=idx.device)
+-            angles = pen_xy[..., None].float() * (torch.pi / 2 ** (k + 1))
+-            x = x + self.pen_pos_proj(torch.cat([angles.sin(), angles.cos()], dim=-1).flatten(-2))
++            x = x + self.placed(pen_xy)
+         return rms_norm(x)
+ 
++    def pen_positions(self, idx):
++        pen_xy = self.pen_deltas[idx].cumsum(dim=1)
++        if self.cfg.pen_reset:
++            steps = torch.arange(idx.size(1), device=idx.device).expand_as(idx)
++            last_word = torch.where(idx == self.cfg.vocab_size - 2, steps, 0).cummax(dim=1).values
++            pen_xy = pen_xy - pen_xy.gather(1, last_word[..., None].expand(-1, -1, 2))
++        return pen_xy
++
++    def told_shapes(self, shapes, jitter=None):
++        cfg, B, W = self.cfg, len(shapes), self.cfg.shape_slots
++        shift = 0 if jitter is None else jitter[:, None]
++        if cfg.shape_kind == "image":
++            seen = self.shape_net(self.shape_images[shapes].view(B * W, 1, 64, 64).float() / 255)
++            c = seen.flatten(2).transpose(1, 2).reshape(B, W, 64, -1) + self.placed(self.shape_xy[None, None] + shift)
++            mask = (shapes > 0).repeat_interleave(64, 1)
++        else:
++            tokens = shapes.view(B, W, cfg.shape_len)
++            c = self.tok_emb(tokens) + self.placed(self.pen_deltas[tokens].cumsum(dim=2) + shift) + self.shape_pos_emb.weight
++            mask = (tokens != cfg.vocab_size - 4).view(B, -1)
++        c = c + self.shape_slot_emb.weight[None, :, None]
++        return rms_norm(c.reshape(B, mask.size(1), -1).to(self.tok_emb.weight.dtype)), mask
++
+     def told_bytes(self, context):
+         return rms_norm(self.ctx_emb(context) + self.ctx_pos_emb.weight[:context.size(1)]), context != 0
+ 
+@@ -1024,8 +1146,14 @@ class PenTransformer(nn.Module):
+             mask = torch.cat([mask, flags.any(1, keepdim=True)], 1)
+         return c, mask
+ 
+-    def encode_context(self, context, source=None):
+-        c, mask = self.told_vectors(context) if context.is_floating_point() else self.told_bytes(context)
++    def encode_context(self, context, source=None, jitter=None):
++        if self.cfg.shape_kind:
++            n = self.cfg.context_block_size
++            c, mask = self.told_bytes(context[:, :n])
++            shapes, shape_mask = self.told_shapes(context[:, n:], jitter)
++            c, mask = torch.cat([c, shapes], dim=1), torch.cat([mask, shape_mask], dim=1)
++        else:
++            c, mask = self.told_vectors(context) if context.is_floating_point() else self.told_bytes(context)
+         if self.cfg.n_sources > 0:
+             w = torch.zeros(len(context), dtype=torch.long, device=context.device) if source is None else source
+             if self.training or self.cfg.source_dropout >= 1:
+@@ -1044,14 +1172,15 @@ class PenTransformer(nn.Module):
+     def forward(self, idx, context, targets=None, source=None):
+         B, T = idx.shape
+         assert T <= self.cfg.block_size, f"sequence length {T} > block size {self.cfg.block_size}"
+-        pen_xy = self.pen_deltas[idx].cumsum(dim=1)
++        pen_xy, jitter = self.pen_positions(idx), None
+         if self.training and self.cfg.pen_pos_jitter > 0:
+             j = self.cfg.pen_pos_jitter
+-            pen_xy = pen_xy + torch.randint(-j, j + 1, (B, 1, 2), device=idx.device)
++            jitter = torch.randint(-j, j + 1, (B, 1, 2), device=idx.device)
++            pen_xy = pen_xy + jitter
+         head_dim = self.cfg.n_embd // self.cfg.n_head
+         rotary = (pen_rotary_tables(torch.arange(T, device=idx.device), pen_xy, head_dim) if self.cfg.pen_rotary
+                   else rotary_tables(T, head_dim, idx.device))
+-        logits = self.logits(self.embed(idx, pen_xy), *self.encode_context(context, source), rotary)
++        logits = self.logits(self.embed(idx, pen_xy), *self.encode_context(context, source, jitter), rotary)
+         loss = None
+         if targets is not None:
+             loss = F.cross_entropy(logits.flatten(0, 1), targets.flatten(),
+@@ -1079,6 +1208,8 @@ class PenTransformer(nn.Module):
+         tokens = list(idx.split(1, dim=1))
+         for step in range(n - 1):
+             pen_xy = pen_xy + self.pen_deltas[tokens[step]]
++            if self.cfg.pen_reset:
++                pen_xy = torch.where((tokens[step] == self.cfg.vocab_size - 2)[..., None], 0, pen_xy)
+             if self.cfg.pen_rotary:
+                 rotary = pen_rotary_tables(t, pen_xy, head_dim)
+             else:
+@@ -1193,6 +1324,18 @@ def attach_pen_deltas(model, stroke_tok):
+     model.pen_deltas.copy_(torch.as_tensor(stroke_tok.token_deltas(), device=model.pen_deltas.device))
+ 
+ 
++GLYPH_PIXEL, GLYPH_LEFT, GLYPH_TOP = 0.005, -0.02, -0.27
++
++
++def attach_shapes(model, dataset):
++    if dataset.cfg.glyph != "image":
++        return
++    device, centres = model.pen_deltas.device, (np.arange(8) * 8 + 4) * GLYPH_PIXEL
++    xy = np.stack(np.meshgrid(GLYPH_LEFT + centres, GLYPH_TOP + centres), axis=-1).reshape(-1, 2) / dataset.cfg.grid
++    model.shape_images = torch.as_tensor(dataset.told.shape_images, device=device)
++    model.shape_xy = torch.as_tensor(xy, dtype=torch.float32, device=device)
++
++
+ def save_checkpoint(path, model, data_config, merges=None, optimizers=None,
+                     step=None, best_loss=None, sources=None):
+     checkpoint = {
+@@ -1243,7 +1386,9 @@ def load_for_sampling(path, device="cpu"):
+     cfg, m = restore(ckpt["data_config"]), model.cfg
+     tok = stroke_tokenizer(cfg, ckpt["merges"])
+     told = Vectors(cfg, m.context_width, m.context_kinds) if m.context_slots else Labels(cfg)
+-    return model, PenDataset([], [], [], tok, told, cfg, sources=ckpt["sources"]), cfg, ckpt
++    dataset = PenDataset([], [], [], tok, told, cfg, sources=ckpt["sources"])
++    attach_shapes(model, dataset)
++    return model, dataset, cfg, ckpt
+ 
+ 
+ @dataclass
+@@ -1597,6 +1742,7 @@ def train(data_cfg, model_cfg, train_cfg):
+ 
+     model = build(fit(model_cfg, train_dataset)).to(device)
+     attach_pen_deltas(model, stroke_tok)
++    attach_shapes(model, train_dataset)
+     optimizers = make_optimizers(model, train_cfg)
+     torch.manual_seed(data_cfg.seed + train_cfg.train_seed + RANK)
+ 
